@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Kitchen Planner</title>
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three.module.min.js",
+  "OrbitControls": "./vendor/OrbitControls.js",
+  "RoomEnvironment": "./vendor/RoomEnvironment.js"
+} }
+</script>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand" id="brand">Kitchen Planner</div>
+    <input id="projName" class="proj-name" placeholder="Project name" title="Project name">
+    <div class="tb-group">
+      <button id="btnProjects" title="Open / new project">📁 Projects</button>
+      <button id="btnUndo" title="Undo (Ctrl+Z)">↶</button>
+      <button id="btnRedo" title="Redo (Ctrl+Y)">↷</button>
+    </div>
+    <div class="seg" id="viewSeg">
+      <button data-view="2d">2D plan</button>
+      <button data-view="split" class="on">Split</button>
+      <button data-view="3d">3D</button>
+    </div>
+    <div class="tb-group right">
+      <button id="btnPrint" class="primary" title="Blueprint sheet — print or save as PDF">🖨 Blueprint / PDF</button>
+      <div class="menu">
+        <button id="btnExport">Export ▾</button>
+        <div class="menu-list" id="exportMenu">
+          <button data-act="png2d">Plan as PNG</button>
+          <button data-act="svg2d">Plan as SVG</button>
+          <button data-act="png3d">3D view as PNG</button>
+          <button data-act="bomcsv">Equipment list (CSV)</button>
+          <hr>
+          <button data-act="json">Project file (.json)</button>
+          <button data-act="import">Import project file…</button>
+        </div>
+      </div>
+      <button id="btnCatalog" title="Manage equipment catalog">📦 Catalog</button>
+      <button id="btnSettings" title="Settings">⚙</button>
+    </div>
+  </header>
+
+  <!-- Tablet/phone layout: icon sidebar; each icon opens a panel over the views -->
+  <nav class="rail" id="rail">
+    <button data-panel="equip" title="Add equipment"><span class="ic">＋</span><span class="lb">Add</span></button>
+    <button data-panel="props" title="Selected unit / room"><span class="ic">✎</span><span class="lb">Edit</span></button>
+    <button data-panel="bom" title="Equipment list"><span class="ic">☰</span><span class="lb">List</span></button>
+    <button data-panel="menu" title="Project, blueprint, export, settings"><span class="ic">⋯</span><span class="lb">More</span></button>
+    <span class="rail-sep"></span>
+    <button data-rail="undo" title="Undo"><span class="ic">↶</span><span class="lb">Undo</span></button>
+    <button data-rail="redo" title="Redo"><span class="ic">↷</span><span class="lb">Redo</span></button>
+  </nav>
+  <div class="drawer" id="drawer">
+    <div class="drawer-head"><b id="drawerTitle"></b><button id="drawerClose" title="Close">✕</button></div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+  <div id="menuPanel" class="menu-panel">
+    <div class="mp-group">Project</div>
+    <button data-go="projects">📁 Open / new project</button>
+    <button data-go="print" class="primary">🖨 Blueprint / PDF</button>
+    <div class="mp-group">Export</div>
+    <button data-go="png2d">Plan as PNG</button>
+    <button data-go="svg2d">Plan as SVG</button>
+    <button data-go="png3d">3D view as PNG</button>
+    <button data-go="bomcsv">Equipment list (CSV)</button>
+    <button data-go="json">Project file (.json)</button>
+    <button data-go="import">Import project file…</button>
+    <div class="mp-group">Setup</div>
+    <button data-go="catalog">📦 Manage catalog</button>
+    <button data-go="settings">⚙ Settings & backup</button>
+  </div>
+
+  <aside class="left">
+    <div class="panel-title">Equipment</div>
+    <input id="catSearch" type="search" placeholder="Search name, SKU, size…">
+    <select id="catFilter"></select>
+    <div id="catList" class="cat-list"></div>
+    <div class="hint">Drag onto the plan, or click to add.</div>
+  </aside>
+
+  <main id="stage" class="view-split">
+    <section id="planWrap" class="pane">
+      <div class="pane-tools">
+        <button id="zoomFit" title="Fit room">⤢ Fit</button>
+        <button id="zoomIn">＋</button>
+        <button id="zoomOut">－</button>
+        <label><input type="checkbox" id="optSnap" checked> Snap</label>
+        <label><input type="checkbox" id="optDims" checked> Dimensions</label>
+        <label><input type="checkbox" id="optNames" checked> Names</label>
+        <span class="coords" id="coords"></span>
+      </div>
+      <svg id="plan" xmlns="http://www.w3.org/2000/svg"></svg>
+    </section>
+    <section id="view3dWrap" class="pane">
+      <div class="pane-tools">
+        <button data-cam="persp">Perspective</button>
+        <button data-cam="top">Top</button>
+        <button data-cam="front">Front</button>
+        <span class="sep"></span>
+        Walls
+        <select id="wallMode">
+          <option value="auto">Auto (dollhouse)</option>
+          <option value="show">Show all</option>
+          <option value="hide">Hide all</option>
+        </select>
+      </div>
+      <div id="view3d"></div>
+    </section>
+    <div class="selbar" id="selBar">
+      <span class="selbar-name" id="selName"></span>
+      <button data-sel="rot" title="Rotate 90°">⟳</button>
+      <button data-sel="dup" title="Duplicate">⧉</button>
+      <button data-sel="edit" title="Edit size & position">✎</button>
+      <button data-sel="del" class="danger" title="Delete">🗑</button>
+    </div>
+  </main>
+
+  <aside class="right" id="props"></aside>
+
+  <footer class="bom" id="bom">
+    <div class="bom-head" id="bomHead">
+      <span>▴ Equipment list</span><span id="bomSummary"></span>
+    </div>
+    <div class="bom-body" id="bomBody"></div>
+  </footer>
+</div>
+
+<div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
+<div id="toast" class="toast"></div>
+<div id="printSheet"></div>
+<input type="file" id="fileInput" hidden>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
