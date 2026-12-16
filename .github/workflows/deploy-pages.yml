@@ -33,7 +33,7 @@ jobs:
       - name: Build site folder (app files only)
         run: |
           mkdir -p _site
-          cp -r index.html css js vendor docs _site/
+          cp -r index.html css js vendor docs assets _site/
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

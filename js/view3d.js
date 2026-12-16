@@ -5,7 +5,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "OrbitControls";
 import { RoomEnvironment } from "RoomEnvironment";
-import { buildModel, materials } from "./models.js";
+import { buildModel, materials, photoTexture, mmUV } from "./models.js";
 import { roomPoly, roomEdges, nearestWall } from "./room.js";
 
 export class View3D {
@@ -103,8 +103,8 @@ export class View3D {
 
     // floor in the shape of the room
     const poly = roomPoly(room);
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0xb9b1a6, roughness: 0.8, map: tileTexture(), side: THREE.DoubleSide });
-    floorMat.map.repeat.set(1 / 300, 1 / 300); // shape UVs are in mm → one tile per 300 mm
+    // floor photo = 4 × 4 tiles of 300 mm; shape UVs are already in mm
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, map: photoTexture("floor", 1200), side: THREE.DoubleSide });
     const shape = new THREE.Shape(poly.map((q) => new THREE.Vector2(q.x, q.y)));
     const floor = new THREE.Mesh(new THREE.ShapeGeometry(shape), floorMat);
     floor.rotation.x = Math.PI / 2; // shape (x, y) → world (x, 0, z=y)
@@ -118,8 +118,9 @@ export class View3D {
       .filter((i) => i.type === "door" || i.type === "window")
       .map((o) => ({ o, nw: nearestWall(room, o.x, o.y) }))
       .filter((x) => x.nw && x.nw.dist < T + 100);
-    const wallMat = M.plaster.clone();
-    this.disposables = [floorMat, floorMat.map, wallMat];
+    // white tiles, photo = 5 × 5 tiles of 200 mm
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.02, map: photoTexture("walltile", 1000) });
+    this.disposables = [floorMat, wallMat];
     for (const e of edges) {
       if (e.kind !== "wall") continue;
       const g = new THREE.Group();
@@ -142,7 +143,7 @@ export class View3D {
       for (const [a, b, z0, z1] of segs) {
         if (b - a < 1 || z1 - z0 < 1) continue;
         const mid = (a + b) / 2;
-        const m = new THREE.Mesh(new THREE.BoxGeometry(b - a, z1 - z0, T), wallMat);
+        const m = new THREE.Mesh(mmUV(new THREE.BoxGeometry(b - a, z1 - z0, T), b - a, z1 - z0, T), wallMat);
         m.position.set(e.a.x + e.u.x * mid + e.nOut.x * (T / 2), (z0 + z1) / 2, e.a.y + e.u.y * mid + e.nOut.y * (T / 2));
         m.rotation.y = -e.angle; // plan angle (clockwise, y down) → rotation about the up axis
         m.castShadow = m.receiveShadow = true;
@@ -235,20 +236,3 @@ export class View3D {
   }
 }
 
-let _tileCanvas;
-function tileTexture() {
-  if (!_tileCanvas) {
-    const c = (_tileCanvas = document.createElement("canvas"));
-    c.width = c.height = 128;
-    const x = c.getContext("2d");
-    x.fillStyle = "#d8d3cb";
-    x.fillRect(0, 0, 128, 128);
-    x.strokeStyle = "#b7b0a6";
-    x.lineWidth = 3;
-    x.strokeRect(0, 0, 128, 128);
-  }
-  const t = new THREE.CanvasTexture(_tileCanvas);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
