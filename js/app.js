@@ -1,6 +1,7 @@
 import { DEFAULT_CATALOG, CATEGORIES, TYPES, CAT_COLORS } from "./catalog.js";
 import { renderPlan, bbox, planExtents, positionNumbers, STRUCTURAL, isOverhead, fontSize } from "./plan2d.js";
-import { View3D, wallOf } from "./view3d.js";
+import { View3D } from "./view3d.js";
+import { roomPoly, roomEdges, polyBounds, pointInPoly, nearestWall, inwardRotation, segmentsToPoly, polyToSegments } from "./room.js";
 import { parseCSV, toCSV, guessType, parseOpts, optsToString } from "./csv.js";
 
 // ---------------------------------------------------------------- storage
@@ -100,7 +101,7 @@ let vb = null; // viewBox {x,y,w,h}
 let dragging = null;
 
 function fitPlan() {
-  const e = planExtents(project.room, ui.dims);
+  const e = planExtents(project, ui.dims);
   const r = svg.getBoundingClientRect();
   const ar = (r.width || 800) / (r.height || 600);
   let { x, y, w, h } = e;
@@ -127,7 +128,7 @@ function findClashes() {
   const bs = its.map(bbox);
   for (let i = 0; i < its.length; i++) {
     const a = its[i], A = bs[i], az0 = +a.z || 0, az1 = az0 + +a.h;
-    if (A.x0 < -1 || A.y0 < -1 || A.x1 > project.room.w + 1 || A.y1 > project.room.d + 1) out.add(a.id);
+    if (a.type !== "column" && a.type !== "wall" && !insideRoom(A)) out.add(a.id);
     for (let j = i + 1; j < its.length; j++) {
       const b = its[j], B = bs[j], bz0 = +b.z || 0, bz1 = bz0 + +b.h;
       if (A.x0 < B.x1 - 1 && A.x1 > B.x0 + 1 && A.y0 < B.y1 - 1 && A.y1 > B.y0 + 1 && az0 < bz1 - 1 && az1 > bz0 + 1) {
@@ -143,6 +144,13 @@ function findClashes() {
   return out;
 }
 
+// Is a footprint inside the room outline? (corners, edge midpoints and centre, 1 mm inset)
+function insideRoom(b) {
+  const poly = roomPoly(project.room);
+  const x0 = b.x0 + 1, x1 = b.x1 - 1, y0 = b.y0 + 1, y1 = b.y1 - 1, xm = (x0 + x1) / 2, ym = (y0 + y1) / 2;
+  return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [xm, y0], [xm, y1], [x0, ym], [x1, ym], [xm, ym]].every(([x, y]) => pointInPoly(x, y, poly));
+}
+
 function render2D() {
   if (!vb) fitPlan();
   svg.innerHTML = renderPlan(project, { selectedId, clashes: findClashes(), showDims: ui.dims, showNames: ui.names });
@@ -154,7 +162,8 @@ function snapMove(it, nx, ny) {
   if (!ui.snap) return;
   const b = bbox(it);
   const thr = 12 * mmPerPx();
-  const xs = [0, project.room.w], ys = [0, project.room.d];
+  const poly = roomPoly(project.room);
+  const xs = poly.map((q) => q.x), ys = poly.map((q) => q.y);
   for (const o of project.items) {
     if (o.id === it.id || o.type === "door" || o.type === "window") continue;
     const ob = bbox(o);
@@ -173,18 +182,20 @@ function snapMove(it, nx, ny) {
   it.y += dy !== null ? dy : Math.round(b.y0 / g) * g - b.y0;
 }
 
+// Doors and windows sit in the nearest wall (any wall of the outline), facing into the room.
 function snapToWall(it, nx, ny) {
   const room = project.room, T = room.t;
-  const tmp = { x: nx, y: ny };
-  const side = wallOf(tmp, room);
+  const nw = nearestWall(room, nx, ny);
+  if (!nw) { it.x = nx; it.y = ny; return; }
+  const e = nw.e;
   const g = ui.snap ? settings.grid || 10 : 1;
   const half = it.w / 2;
-  const clamp = (v, max) => Math.max(half, Math.min(max - half, Math.round((v - half) / g) * g + half));
+  let along = Math.round((nw.along - half) / g) * g + half;
+  along = e.len <= it.w ? e.len / 2 : Math.max(half, Math.min(e.len - half, along));
   it.d = T;
-  if (side === "top") { it.x = clamp(nx, room.w); it.y = -T / 2; it.rot = 0; }
-  if (side === "bottom") { it.x = clamp(nx, room.w); it.y = room.d + T / 2; it.rot = 180; }
-  if (side === "left") { it.y = clamp(ny, room.d); it.x = -T / 2; it.rot = 270; }
-  if (side === "right") { it.y = clamp(ny, room.d); it.x = room.w + T / 2; it.rot = 90; }
+  it.x = e.a.x + e.u.x * along + e.nOut.x * (T / 2);
+  it.y = e.a.y + e.u.y * along + e.nOut.y * (T / 2);
+  it.rot = Math.round(inwardRotation(e) * 100) / 100;
 }
 
 // Pointer handling: one finger/mouse drags a unit or pans; two fingers pinch-zoom and pan.
@@ -340,6 +351,7 @@ function freeSpot(it) {
     for (let x = it.w / 2; x + it.w / 2 <= room.w; x += 50) {
       const t = { ...it, x, y };
       const b = bbox(t);
+      if (!insideRoom(b)) continue;
       const hit = project.items.some((o) => {
         if (o.type === "door" || o.type === "window") return false;
         const ob = bbox(o), z0 = +it.z || 0, z1 = z0 + it.h, oz0 = +o.z || 0, oz1 = oz0 + +o.h;
@@ -523,11 +535,14 @@ function renderRoomProps(el) {
     <h3>Room & project</h3>
     <div class="sub">Select a unit on the plan to edit it.</div>
     <div class="section"><div class="t">Room (inside, mm)</div>
+      ${r.poly ? `<div class="small" style="margin-bottom:8px">Custom shape · ${r.poly.length} sides · overall ${r.w} × ${r.d}</div>
+      <div class="row3"><div><label>Height</label><input id="rH" type="number" step="10" value="${r.h}"></div></div>` : `
       <div class="row3">
         <div><label>Width</label><input id="rW" type="number" step="10" value="${r.w}"></div>
         <div><label>Depth</label><input id="rD" type="number" step="10" value="${r.d}"></div>
         <div><label>Height</label><input id="rH" type="number" step="10" value="${r.h}"></div>
-      </div>
+      </div>`}
+      <div class="btn-row"><button id="rShape">📐 ${r.poly ? "Edit room shape" : "Custom room shape…"}</button></div>
       <div class="field"><label>Wall thickness</label><input id="rT" type="number" step="10" value="${r.t}"></div>
       <div class="field"><label>Snap grid</label><select id="rGrid">${[1, 10, 25, 50, 100].map((g) => `<option value="${g}" ${settings.grid == g ? "selected" : ""}>${g === 1 ? "off" : g + " mm"}</option>`).join("")}</select></div>
     </div>
@@ -539,18 +554,21 @@ function renderRoomProps(el) {
       <div class="field full"><label>Notes (printed on blueprint)</label><textarea id="jNotes" rows="4">${esc(project.notes)}</textarea></div>
     </div>
     <div class="section"><div class="t">Summary</div>
-      <div class="small">${project.items.filter((i) => !STRUCTURAL.has(i.type)).length} units · floor ${(r.w * r.d / 1e6).toFixed(2)} m²</div>
+      <div class="small">${project.items.filter((i) => !STRUCTURAL.has(i.type)).length} units · floor ${(Math.abs(polyAreaOf(r)) / 1e6).toFixed(2)} m²</div>
     </div>
   </div>`;
   const bind = (id, fn) => $("#" + id).addEventListener("change", (e) => change(() => fn(e.target.value)));
   const roomChange = (k, v) => {
     r[k] = Math.max(k === "t" ? 50 : 500, num(v, r[k]));
     // keep doors/windows on their walls
-    for (const it of project.items) if (it.type === "door" || it.type === "window") snapToWall(it, it.x, it.y);
+    resnapOpenings();
     vb = null;
   };
-  bind("rW", (v) => roomChange("w", v));
-  bind("rD", (v) => roomChange("d", v));
+  if (!r.poly) {
+    bind("rW", (v) => roomChange("w", v));
+    bind("rD", (v) => roomChange("d", v));
+  }
+  $("#rShape").onclick = showShapeEditor;
   bind("rH", (v) => roomChange("h", v));
   bind("rT", (v) => roomChange("t", v));
   $("#rGrid").addEventListener("change", (e) => { settings.grid = +e.target.value; LS.set("settings", settings); });
@@ -559,6 +577,101 @@ function renderRoomProps(el) {
   bind("jDes", (v) => (project.designer = v));
   bind("jRev", (v) => (project.rev = v));
   bind("jNotes", (v) => (project.notes = v));
+}
+
+function polyAreaOf(room) {
+  const poly = roomPoly(room);
+  let a = 0;
+  for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length]; a += p.x * q.y - q.x * p.y; }
+  return a / 2;
+}
+
+// ---------------------------------------------------------------- room shape editor
+// The outline is entered like a tape-measure walk: start at a corner, go clockwise, and for each
+// side give its direction, length and whether it is a wall or open. The last side closes itself.
+const DIR_LABEL = { right: "→ Right", down: "↓ Down", left: "← Left", up: "↑ Up" };
+function showShapeEditor() {
+  const start = polyToSegments(roomPoly(project.room));
+  let segs = start.segments.map((x) => ({ ...x }));
+  let closeKind = start.closeKind;
+  const draw = () => {
+    const poly = segmentsToPoly(segs, closeKind);
+    const ok = poly.length >= 3 && Math.abs(polyAreaOf({ poly })) > 1000;
+    let closing = "";
+    if (poly.length >= 3) {
+      // the closing side runs from where the walk ended back to the start
+      let x = 0, y = 0;
+      const D = { right: [1, 0], down: [0, 1], left: [-1, 0], up: [0, -1] };
+      for (const sg of segs) { x += D[sg.dir][0] * sg.len; y += D[sg.dir][1] * sg.len; }
+      const len = Math.round(Math.hypot(x, y));
+      closing = len < 1 ? "already closed" : `${len} mm back to the start${Math.abs(x) > 1 && Math.abs(y) > 1 ? " (diagonal)" : ""}`;
+    }
+    let preview = "";
+    if (ok) {
+      const bd = polyBounds(poly);
+      const room = { ...project.room, poly, w: bd.x1, d: bd.y1 };
+      const tmp = { room, items: [] };
+      const e = planExtents(tmp, true);
+      preview = `<svg viewBox="${e.x} ${e.y} ${e.w} ${e.h}" style="width:100%;max-height:340px;background:#fff;border:1px solid var(--line);border-radius:8px">${uniqueIds(renderPlan(tmp, { showDims: true, print: true }), "s")}</svg>`;
+    }
+    openModal(`<h2>Room shape <button id="mClose">✕</button></h2>
+      <p class="muted small" style="margin-top:-6px">Start at a corner and walk around the room <b>clockwise</b>. For each side, give its direction and length (inside measurements, mm).
+      Mark sides that have no wall (an opening into another room) as <b>Open</b>. Doors and windows are added later from the <i>Room</i> category, on top of a wall. The last side closes the outline by itself.</p>
+      <div class="btn-row"><button id="sRect">Start from a rectangle</button><button id="sL">Start from an L-shape</button></div>
+      <table class="grid"><thead><tr><th>#</th><th>Direction</th><th>Length (mm)</th><th>Type</th><th></th></tr></thead><tbody>
+      ${segs.map((sg, i) => `<tr data-i="${i}"><td>${i + 1}</td>
+        <td><select data-k="dir">${Object.entries(DIR_LABEL).map(([k, v]) => `<option value="${k}" ${sg.dir === k ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+        <td><input data-k="len" type="number" step="10" min="0" value="${sg.len}" style="width:110px"></td>
+        <td><select data-k="kind"><option value="wall" ${sg.kind !== "open" ? "selected" : ""}>Wall</option><option value="open" ${sg.kind === "open" ? "selected" : ""}>Open</option></select></td>
+        <td style="white-space:nowrap"><button data-a="ins" title="Insert a side after this one">＋</button> <button data-a="del" class="danger" title="Remove">✕</button></td></tr>`).join("")}
+      <tr><td>${segs.length + 1}</td><td colspan="2" class="muted small">Closing side: ${closing}</td>
+        <td><select id="sClose"><option value="wall" ${closeKind !== "open" ? "selected" : ""}>Wall</option><option value="open" ${closeKind === "open" ? "selected" : ""}>Open</option></select></td><td></td></tr>
+      </tbody></table>
+      <div class="btn-row"><button id="sAdd">＋ Add side</button></div>
+      ${preview || `<div class="warn">The outline needs at least three sides that enclose an area.</div>`}
+      <div class="btn-row"><button class="primary" id="sSave" ${ok ? "" : "disabled"}>Use this shape</button>
+        ${project.room.poly ? `<button id="sPlain">Back to a plain rectangle</button>` : ""}<button id="sCancel">Cancel</button></div>`);
+    $("#mClose").onclick = $("#sCancel").onclick = closeModal;
+    $$("#modalBox tr[data-i]").forEach((tr) => {
+      const i = +tr.dataset.i;
+      tr.querySelectorAll("[data-k]").forEach((el) => el.addEventListener("change", () => {
+        const k = el.dataset.k;
+        segs[i][k] = k === "len" ? Math.max(0, num(el.value)) : el.value;
+        draw();
+      }));
+      tr.querySelector('[data-a="ins"]').onclick = () => { segs.splice(i + 1, 0, { dir: segs[i].dir, len: 1000, kind: "wall" }); draw(); };
+      tr.querySelector('[data-a="del"]').onclick = () => { segs.splice(i, 1); draw(); };
+    });
+    $("#sClose").onchange = (e) => { closeKind = e.target.value; draw(); };
+    $("#sAdd").onclick = () => { segs.push({ dir: "right", len: 1000, kind: "wall" }); draw(); };
+    $("#sRect").onclick = () => { segs = [{ dir: "right", len: 6000, kind: "wall" }, { dir: "down", len: 4000, kind: "wall" }, { dir: "left", len: 6000, kind: "wall" }]; closeKind = "wall"; draw(); };
+    $("#sL").onclick = () => {
+      segs = [{ dir: "right", len: 6000, kind: "wall" }, { dir: "down", len: 2500, kind: "wall" }, { dir: "left", len: 2500, kind: "wall" },
+        { dir: "down", len: 2000, kind: "wall" }, { dir: "left", len: 3500, kind: "wall" }];
+      closeKind = "wall"; draw();
+    };
+    if ($("#sPlain")) $("#sPlain").onclick = () => {
+      closeModal();
+      change(() => { delete project.room.poly; resnapOpenings(); vb = null; });
+    };
+    $("#sSave").onclick = () => {
+      if (!ok) return;
+      closeModal();
+      change(() => {
+        const bd = polyBounds(poly);
+        project.room.poly = poly;
+        project.room.w = bd.x1;
+        project.room.d = bd.y1;
+        resnapOpenings();
+        vb = null;
+      });
+      v3.firstFit = true;
+    };
+  };
+  draw();
+}
+function resnapOpenings() {
+  for (const it of project.items) if (it.type === "door" || it.type === "window") snapToWall(it, it.x, it.y);
 }
 
 // ---------------------------------------------------------------- equipment list (BOM)
@@ -848,14 +961,19 @@ $("#exportMenu").addEventListener("click", async (e) => {
 });
 
 function planSVGString(opts = {}) {
-  const e = planExtents(project.room, true);
-  const inner = renderPlan(project, { showDims: true, showNames: true, print: true, ...opts });
+  const e = planExtents(project, true);
+  const inner = uniqueIds(renderPlan(project, { showDims: true, showNames: true, print: true, ...opts }), "p");
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${e.x} ${e.y} ${e.w} ${e.h}" width="${e.w / 10}mm" height="${e.h / 10}mm" font-family="Arial, sans-serif"><rect x="${e.x}" y="${e.y}" width="${e.w}" height="${e.h}" fill="#fff"/>${inner}</svg>`;
+}
+// Extra copies of the plan (print sheet, previews) get their own pattern ids: url(#id) resolves to the
+// first element with that id in the page, and the on-screen plan may be hidden when printing.
+function uniqueIds(svgStr, prefix) {
+  return svgStr.replace(/(id="|url\(#)(hatch|gridMinor|gridMajor)/g, `$1${prefix}-$2`);
 }
 function svgToPng(svgStr, width) {
   return new Promise((res) => {
     const img = new Image();
-    const e = planExtents(project.room, true);
+    const e = planExtents(project, true);
     img.onload = () => {
       const c = document.createElement("canvas");
       c.width = width; c.height = Math.round((width * e.h) / e.w);

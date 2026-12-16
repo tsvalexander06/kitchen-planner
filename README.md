@@ -27,6 +27,14 @@ There is no build step and no server code. It's plain HTML and JavaScript, with 
 
 A unit outlined in red overlaps another unit or sticks out of the room.
 
+### Rooms that aren't rectangles
+
+Click empty floor, then **📐 Custom room shape…** in the right panel (on a tablet: **✎ Edit**). Start at a corner and walk around the room **clockwise**. For each side, give its direction (→ ↓ ← ↑), its length in mm, and whether it's a **Wall** or **Open** (no wall, e.g. an opening into another room). The last side closes the outline by itself, and a live preview shows the result with dimensions.
+
+- **Doors and windows** come from the *Room* category. They attach to the nearest wall of any shape, facing into the room.
+- **Columns and partition walls** are also in *Room*. They can stand partly outside the room line.
+- **Back to a plain rectangle** in the same window removes the custom shape.
+
 ### On a tablet or phone (e.g. Galaxy Z Fold)
 
 On screens narrower than about 1280 px, and on touch screens, the screen shows only the **2D plan** or the **3D view**. Switch between them at the top right. Everything else is in the sidebar on the left:

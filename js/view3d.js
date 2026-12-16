@@ -6,6 +6,7 @@ import * as THREE from "three";
 import { OrbitControls } from "OrbitControls";
 import { RoomEnvironment } from "RoomEnvironment";
 import { buildModel, materials } from "./models.js";
+import { roomPoly, roomEdges, nearestWall } from "./room.js";
 
 export class View3D {
   constructor(container, { onSelect } = {}) {
@@ -100,53 +101,50 @@ export class View3D {
     this.itemObjs.clear();
     this.openings = [];
 
-    // floor
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0xb9b1a6, roughness: 0.8, map: tileTexture() });
-    floorMat.map.repeat.set(room.w / 300, room.d / 300);
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(room.w, room.d), floorMat);
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.set(room.w / 2, 0, room.d / 2);
+    // floor in the shape of the room
+    const poly = roomPoly(room);
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0xb9b1a6, roughness: 0.8, map: tileTexture(), side: THREE.DoubleSide });
+    floorMat.map.repeat.set(1 / 300, 1 / 300); // shape UVs are in mm → one tile per 300 mm
+    const shape = new THREE.Shape(poly.map((q) => new THREE.Vector2(q.x, q.y)));
+    const floor = new THREE.Mesh(new THREE.ShapeGeometry(shape), floorMat);
+    floor.rotation.x = Math.PI / 2; // shape (x, y) → world (x, 0, z=y)
     floor.receiveShadow = true;
     this.root.add(floor);
 
-    // walls, cut around doors and windows that sit in them
+    // walls: one group per wall edge of the outline, cut around the doors and windows in it
     const T = room.t, H = room.h;
-    const openings = items.filter((i) => i.type === "door" || i.type === "window");
-    const wallDefs = [
-      { side: "top", len: room.w, origin: [0, -T / 2], axis: "x", out: [0, -1] },
-      { side: "bottom", len: room.w, origin: [0, room.d + T / 2], axis: "x", out: [0, 1] },
-      { side: "left", len: room.d, origin: [-T / 2, 0], axis: "y", out: [-1, 0] },
-      { side: "right", len: room.d, origin: [room.w + T / 2, 0], axis: "y", out: [1, 0] },
-    ];
+    const edges = roomEdges(room);
+    const openings = items
+      .filter((i) => i.type === "door" || i.type === "window")
+      .map((o) => ({ o, nw: nearestWall(room, o.x, o.y) }))
+      .filter((x) => x.nw && x.nw.dist < T + 100);
     const wallMat = M.plaster.clone();
     this.disposables = [floorMat, floorMat.map, wallMat];
-    for (const wd of wallDefs) {
+    for (const e of edges) {
+      if (e.kind !== "wall") continue;
       const g = new THREE.Group();
-      g.userData.out = wd.out;
-      g.userData.side = wd.side;
+      g.userData.edge = e;
       const holes = openings
-        .filter((o) => wallOf(o, room) === wd.side)
-        .map((o) => {
-          const along = wd.axis === "x" ? o.x : o.y;
-          return { a: along - o.w / 2, b: along + o.w / 2, z0: +o.z || 0, z1: (+o.z || 0) + +o.h };
-        })
+        .filter((x) => x.nw.e.i === e.i)
+        .map(({ o, nw }) => ({ a: nw.along - o.w / 2, b: nw.along + o.w / 2, z0: +o.z || 0, z1: (+o.z || 0) + +o.h }))
         .sort((p, q) => p.a - q.a);
       const segs = [];
-      let cur = -T; // extend through the corners
-      const end = wd.len + T;
+      // run through convex corners so neighbouring walls meet
+      let cur = e.convexA && e.wallA ? -T : 0;
+      const end = e.len + (e.convexB && e.wallB ? T : 0);
       for (const ho of holes) {
         if (ho.a > cur) segs.push([cur, ho.a, 0, H]);
-        if (ho.z0 > 0) segs.push([ho.a, ho.b, 0, ho.z0]);
-        if (ho.z1 < H) segs.push([ho.a, ho.b, ho.z1, H]);
+        if (ho.z0 > 0) segs.push([Math.max(cur, ho.a), ho.b, 0, ho.z0]);
+        if (ho.z1 < H) segs.push([Math.max(cur, ho.a), ho.b, ho.z1, H]);
         cur = Math.max(cur, ho.b);
       }
       if (cur < end) segs.push([cur, end, 0, H]);
       for (const [a, b, z0, z1] of segs) {
-        const len = b - a, mid = (a + b) / 2;
-        const geo = wd.axis === "x" ? new THREE.BoxGeometry(len, z1 - z0, T) : new THREE.BoxGeometry(T, z1 - z0, len);
-        const m = new THREE.Mesh(geo, wallMat);
-        if (wd.axis === "x") m.position.set(mid, (z0 + z1) / 2, wd.origin[1]);
-        else m.position.set(wd.origin[0], (z0 + z1) / 2, mid);
+        if (b - a < 1 || z1 - z0 < 1) continue;
+        const mid = (a + b) / 2;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(b - a, z1 - z0, T), wallMat);
+        m.position.set(e.a.x + e.u.x * mid + e.nOut.x * (T / 2), (z0 + z1) / 2, e.a.y + e.u.y * mid + e.nOut.y * (T / 2));
+        m.rotation.y = -e.angle; // plan angle (clockwise, y down) → rotation about the up axis
         m.castShadow = m.receiveShadow = true;
         g.add(m);
       }
@@ -160,14 +158,13 @@ export class View3D {
       obj.userData.itemId = it.id;
       obj.position.set(it.x, +it.z || 0, it.y);
       obj.rotation.y = (-(+it.rot || 0) * Math.PI) / 180;
-      if (it.type === "door" || it.type === "window") {
+      const op = openings.find((x) => x.o === it);
+      if (op) {
         // sit in the middle of the wall thickness
-        const side = wallOf(it, room);
-        if (side === "top") obj.position.z = -T / 2;
-        if (side === "bottom") obj.position.z = room.d + T / 2;
-        if (side === "left") obj.position.x = -T / 2;
-        if (side === "right") obj.position.x = room.w + T / 2;
-        obj.userData.wall = side;
+        const { e, along } = op.nw;
+        obj.position.x = e.a.x + e.u.x * along + e.nOut.x * (T / 2);
+        obj.position.z = e.a.y + e.u.y * along + e.nOut.y * (T / 2);
+        obj.userData.wall = e.i;
         this.openings.push(obj);
       }
       this.root.add(obj);
@@ -222,16 +219,13 @@ export class View3D {
       let vis = true;
       if (this.wallMode === "hide") vis = false;
       else if (this.wallMode === "auto" && this.room) {
-        const [ox, oz] = g.userData.out;
-        const r = this.room;
-        // hide a wall when the camera is outside it (dollhouse view)
-        if (ox < 0 && cam.x < 0) vis = false;
-        if (ox > 0 && cam.x > r.w / 1000) vis = false;
-        if (oz < 0 && cam.z < 0) vis = false;
-        if (oz > 0 && cam.z > r.d / 1000) vis = false;
+        // dollhouse: hide a wall when the camera is on its outer side
+        const e = g.userData.edge;
+        const dx = cam.x * 1000 - e.a.x, dz = cam.z * 1000 - e.a.y;
+        if (dx * e.nOut.x + dz * e.nOut.y > 0) vis = false;
       }
       g.visible = vis;
-      for (const o of this.openings || []) if (o.userData.wall === g.userData.side) o.visible = vis;
+      for (const o of this.openings || []) if (o.userData.wall === g.userData.edge.i) o.visible = vis;
     }
   }
 
@@ -239,12 +233,6 @@ export class View3D {
     this.renderer.render(this.scene, this.camera);
     return this.renderer.domElement.toDataURL("image/png");
   }
-}
-
-// Which wall a door/window belongs to (nearest wall to its centre).
-export function wallOf(it, room) {
-  const d = { top: Math.abs(it.y), bottom: Math.abs(room.d - it.y), left: Math.abs(it.x), right: Math.abs(room.w - it.x) };
-  return Object.entries(d).sort((a, b) => a[1] - b[1])[0][0];
 }
 
 let _tileCanvas;

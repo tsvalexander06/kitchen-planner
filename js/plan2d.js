@@ -2,6 +2,7 @@
 // rot = 0 means the unit's back is towards the top of the plan and its front
 // faces down (+y). Rotation is clockwise in degrees.
 import { CAT_COLORS } from "./catalog.js";
+import { roomPoly, roomEdges, wallQuad, polyBounds, rayToOutline, nearestWall } from "./room.js";
 
 export const STRUCTURAL = new Set(["door", "window", "column", "wall"]);
 export const OVERHEAD_Z = 1300; // units mounted at/above this are drawn dashed (overhead)
@@ -52,12 +53,21 @@ export function renderPlan(project, opts = {}) {
     </pattern>
   </defs>`;
 
-  // floor + grid
-  out += `<rect x="0" y="0" width="${room.w}" height="${room.d}" fill="${print ? "#fff" : "url(#gridMajor)"}"/>`;
+  // floor + grid, clipped to the room outline
+  const poly = roomPoly(room);
+  const polyD = "M" + poly.map((p) => `${r(p.x)} ${r(p.y)}`).join("L") + "Z";
+  out += `<path d="${polyD}" fill="${print ? "#fff" : "url(#gridMajor)"}"/>`;
 
-  // walls (outer ring)
-  out += `<path fill-rule="evenodd" fill="url(#hatch)" stroke="#222" stroke-width="10"
-    d="M${-T} ${-T}H${room.w + T}V${room.d + T}H${-T}Z M0 0V${room.d}H${room.w}V0Z"/>`;
+  // walls: one hatched band outside each wall edge; open edges are a dashed line
+  for (const e of roomEdges(room)) {
+    if (e.kind === "wall") {
+      const q = wallQuad(e, T);
+      out += `<path fill="url(#hatch)" stroke="#222" stroke-width="10" stroke-linejoin="miter"
+        d="M${q.map((p) => `${r(p.x)} ${r(p.y)}`).join("L")}Z"/>`;
+    } else {
+      out += `<line x1="${e.a.x}" y1="${e.a.y}" x2="${e.b.x}" y2="${e.b.y}" stroke="#7a828c" stroke-width="12" stroke-dasharray="80 50"/>`;
+    }
+  }
 
   // floor-standing first, overhead last, structural openings on top of walls
   const order = [...items].sort((a, b) => layer(a) - layer(b) || (+a.z || 0) - (+b.z || 0));
@@ -281,42 +291,50 @@ function dimV(y1, y2, x, label, fs, color = "#222", extFrom = null) {
 
 function overallDims(room, fs) {
   const T = room.t, off = T + fs * 6;
-  return dimH(0, room.w, -off, room.w, fs, "#000", -T) + dimV(0, room.d, -off, room.d, fs, "#000", -T);
+  const bd = polyBounds(roomPoly(room));
+  return dimH(bd.x0, bd.x1, bd.y0 - off, Math.round(bd.x1 - bd.x0), fs, "#000", bd.y0 - T) +
+    dimV(bd.y0, bd.y1, bd.x0 - off, Math.round(bd.y1 - bd.y0), fs, "#000", bd.x0 - T);
 }
 
+// Dimension chains along every straight (horizontal/vertical) edge of the outline: the edge's
+// length split at the sides of the units standing against it. Chains facing the same way share
+// one line outside the room, like on an architect's drawing.
 function wallChains(project, fs) {
   const { room, items } = project;
   const T = room.t, tol = 200, off = T + fs * 3;
+  const custom = Array.isArray(room.poly) && room.poly.length >= 3;
+  const edges = roomEdges(room).filter((e) => Math.abs(e.u.x) < 1e-6 || Math.abs(e.u.y) < 1e-6);
+  const bd = polyBounds(roomPoly(room));
+  const lineFor = { down: bd.y1 + off + fs * 0.7, up: bd.y0 - off, right: bd.x1 + off + fs * 0.7, left: bd.x0 - off };
+  const boxes = items
+    .filter((it) => !(it.type === "column" || it.type === "wall" || it.type === "drain" || isOverhead(it)))
+    .map((it) => bbox(it));
   let s = "";
-  const sides = {
-    top: (b, it) => b.y0 <= tol,
-    bottom: (b) => b.y1 >= room.d - tol,
-    left: (b) => b.x0 <= tol,
-    right: (b) => b.x1 >= room.w - tol,
-  };
-  for (const [side, test] of Object.entries(sides)) {
-    const horiz = side === "top" || side === "bottom";
-    const len = horiz ? room.w : room.d;
-    const pts = new Set([0, len]);
+  for (const e of edges) {
+    const horiz = Math.abs(e.u.y) < 1e-6;
+    const face = horiz ? (e.nOut.y > 0 ? "down" : "up") : e.nOut.x > 0 ? "right" : "left";
+    const lo = horiz ? Math.min(e.a.x, e.b.x) : Math.min(e.a.y, e.b.y);
+    const hi = horiz ? Math.max(e.a.x, e.b.x) : Math.max(e.a.y, e.b.y);
+    const at = horiz ? e.a.y : e.a.x; // the edge's line
+    const pts = new Set([Math.round(lo), Math.round(hi)]);
     let any = false;
-    for (const it of items) {
-      if (it.type === "column" || it.type === "wall" || it.type === "drain" || isOverhead(it)) continue;
-      const b = bbox(it);
-      if (!test(b, it)) continue;
-      any = true;
+    for (const b of boxes) {
+      // the unit's side that faces this edge must touch it, and the unit must overlap the edge's span
+      const side = face === "up" ? b.y0 : face === "down" ? b.y1 : face === "left" ? b.x0 : b.x1;
       const a0 = horiz ? b.x0 : b.y0, a1 = horiz ? b.x1 : b.y1;
-      pts.add(Math.round(Math.max(0, Math.min(len, a0))));
-      pts.add(Math.round(Math.max(0, Math.min(len, a1))));
+      if (Math.abs(side - at) > tol || a1 <= lo || a0 >= hi) continue;
+      any = true;
+      pts.add(Math.round(Math.max(lo, Math.min(hi, a0))));
+      pts.add(Math.round(Math.max(lo, Math.min(hi, a1))));
     }
-    if (!any) continue;
-    const arr = [...pts].sort((a, b) => a - b);
+    // nothing against this edge and it spans the whole room: the overall dimension already says it
+    if (!any && (!custom || Math.abs(hi - lo - (horiz ? bd.x1 - bd.x0 : bd.y1 - bd.y0)) < 1)) continue;
+    const arr = [...pts].sort((x, y) => x - y);
+    const ext = at + (face === "down" || face === "right" ? T : -T);
     for (let i = 0; i < arr.length - 1; i++) {
-      const a = arr[i], b = arr[i + 1];
-      if (b - a < 20) continue;
-      if (side === "top") s += dimH(a, b, -off, b - a, fs, "#333", -T);
-      if (side === "bottom") s += dimH(a, b, room.d + off + fs * 0.7, b - a, fs, "#333", room.d + T);
-      if (side === "left") s += dimV(a, b, -off, b - a, fs, "#333", -T);
-      if (side === "right") s += dimV(a, b, room.w + off + fs * 0.7, b - a, fs, "#333", room.w + T);
+      const p = arr[i], q = arr[i + 1];
+      if (q - p < 20) continue;
+      s += horiz ? dimH(p, q, lineFor[face], q - p, fs, "#333", ext) : dimV(p, q, lineFor[face], q - p, fs, "#333", ext);
     }
   }
   return s;
@@ -331,7 +349,10 @@ export function clearances(it, project) {
     const oz0 = +o.z || 0, oz1 = oz0 + +o.h;
     return oz0 < z1 && oz1 > z0;
   }).map(bbox);
-  let left = 0, right = room.w, top = 0, bottom = room.d;
+  const cy0 = (b.y0 + b.y1) / 2, cx0 = (b.x0 + b.x1) / 2;
+  const ray = (x, y, dx, dy) => { const d = rayToOutline(room, x, y, dx, dy); return isFinite(d) ? d : 0; };
+  let left = b.x0 - ray(b.x0, cy0, -1, 0), right = b.x1 + ray(b.x1, cy0, 1, 0);
+  let top = b.y0 - ray(cx0, b.y0, 0, -1), bottom = b.y1 + ray(cx0, b.y1, 0, 1);
   for (const o of others) {
     const yOverlap = o.y0 < b.y1 && o.y1 > b.y0;
     const xOverlap = o.x0 < b.x1 && o.x1 > b.x0;
@@ -345,16 +366,20 @@ export function clearances(it, project) {
 
 function clearanceDims(it, project, fs) {
   if (it.type === "door" || it.type === "window") {
-    // position along the wall
-    const b = bbox(it), room = project.room;
-    const horiz = b.w >= b.h;
-    const col = "#2f7df6";
-    if (horiz) {
-      const y = b.y0 < room.d / 2 ? room.t + fs * 1.4 : room.d - room.t - fs * 1.4;
-      return dimH(0, b.x0, y, Math.round(b.x0), fs, col) + dimH(b.x1, room.w, y, Math.round(room.w - b.x1), fs, col);
-    }
-    const x = b.x0 < room.w / 2 ? room.t + fs * 1.4 : room.w - room.t - fs * 1.4;
-    return dimV(0, b.y0, x, Math.round(b.y0), fs, col) + dimV(b.y1, room.d, x, Math.round(room.d - b.y1), fs, col);
+    // position along its wall: distance from each end of the wall to the opening
+    const room = project.room, col = "#2f7df6";
+    const nw = nearestWall(room, it.x, it.y);
+    if (!nw) return "";
+    const e = nw.e, horiz = Math.abs(e.u.y) < 1e-6, vert = Math.abs(e.u.x) < 1e-6;
+    if (!horiz && !vert) return "";
+    const s0 = Math.max(0, nw.along - it.w / 2), s1 = Math.min(e.len, nw.along + it.w / 2);
+    const P = (t) => (horiz ? e.a.x + e.u.x * t : e.a.y + e.u.y * t);
+    const line = (horiz ? e.a.y : e.a.x) + (horiz ? e.nIn.y : e.nIn.x) * fs * 1.4;
+    const seg = (t0, t1) => {
+      const p = Math.min(P(t0), P(t1)), q = Math.max(P(t0), P(t1));
+      return horiz ? dimH(p, q, line, Math.round(q - p), fs, col) : dimV(p, q, line, Math.round(q - p), fs, col);
+    };
+    return seg(0, s0) + seg(s1, e.len);
   }
   const { b, left, right, top, bottom } = clearances(it, project);
   const col = "#2f7df6";
@@ -369,8 +394,16 @@ function clearanceDims(it, project, fs) {
   return s;
 }
 
-export function planExtents(room, showDims) {
+// Area to show/print: the room outline plus any units outside it, with room for dimensions.
+export function planExtents(project, showDims) {
+  const room = project.room;
   const fs = fontSize(room);
   const m = room.t + fs * (showDims ? 8.5 : 7);
-  return { x: -m, y: -m, w: room.w + 2 * m, h: room.d + 2 * m };
+  const bd = polyBounds(roomPoly(room));
+  for (const it of project.items || []) {
+    const b = bbox(it);
+    bd.x0 = Math.min(bd.x0, b.x0); bd.y0 = Math.min(bd.y0, b.y0);
+    bd.x1 = Math.max(bd.x1, b.x1); bd.y1 = Math.max(bd.y1, b.y1);
+  }
+  return { x: bd.x0 - m, y: bd.y0 - m, w: bd.x1 - bd.x0 + 2 * m, h: bd.y1 - bd.y0 + 2 * m };
 }
