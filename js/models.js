@@ -5,10 +5,46 @@
 import * as THREE from "three";
 
 const M = {};
+
+// Photo textures (assets/textures). UVs of boxes are set in millimetres (see mmUV),
+// so `size` is how many mm one copy of the image covers in the real world.
+const TEX_BASE = new URL("../assets/textures/", import.meta.url).href;
+const _tex = {};
+const _loader = new THREE.TextureLoader();
+export function photoTexture(name, size) {
+  const key = name + "@" + size;
+  if (!_tex[key]) {
+    const t = _loader.load(TEX_BASE + name + ".jpg");
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 8;
+    t.repeat.set(1 / size, 1 / size);
+    _tex[key] = t;
+  }
+  return _tex[key];
+}
+
+// Rewrite a BoxGeometry's UVs so 1 unit = 1 mm on every face: textures then keep
+// their real size instead of stretching to fit each panel.
+export function mmUV(geo, w, h, d) {
+  const uv = geo.attributes.uv;
+  // face order of BoxGeometry: +x, -x, +y, -y, +z, -z (4 vertices each)
+  const dims = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let f = 0; f < 6; f++) {
+    for (let k = 0; k < 4; k++) {
+      const i = f * 4 + k;
+      uv.setXY(i, uv.getX(i) * dims[f][0], uv.getY(i) * dims[f][1]);
+    }
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
 function mats() {
   if (M.steel) return M;
-  M.steel = new THREE.MeshStandardMaterial({ color: 0xc4c8ce, metalness: 0.8, roughness: 0.3 });
-  M.brushed = new THREE.MeshStandardMaterial({ color: 0xa9aeb5, metalness: 0.85, roughness: 0.38 });
+  M.steel = new THREE.MeshStandardMaterial({ color: 0xf2f4f7, metalness: 0.7, roughness: 0.3, map: photoTexture("steel", 700) });
+  M.brushed = new THREE.MeshStandardMaterial({ color: 0xd2d6dc, metalness: 0.7, roughness: 0.4, map: photoTexture("steel", 500) });
+  M.grate = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.35, roughness: 0.6, map: photoTexture("grate", 1) });
   M.dark = new THREE.MeshStandardMaterial({ color: 0x2b2e33, metalness: 0.4, roughness: 0.6 });
   M.black = new THREE.MeshStandardMaterial({ color: 0x141518, metalness: 0.2, roughness: 0.7 });
   M.glass = new THREE.MeshStandardMaterial({ color: 0x1d2a36, metalness: 0.1, roughness: 0.05, transparent: true, opacity: 0.55 });
@@ -25,7 +61,8 @@ function mats() {
 }
 
 function box(g, w, h, d, mat, x = 0, y = 0, z = 0) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(Math.max(w, 1), Math.max(h, 1), Math.max(d, 1)), mat);
+  const W = Math.max(w, 1), H = Math.max(h, 1), D = Math.max(d, 1);
+  const m = new THREE.Mesh(mmUV(new THREE.BoxGeometry(W, H, D), W, H, D), mat);
   m.position.set(x, y + h / 2, z); // y is the bottom of the box
   m.castShadow = true;
   m.receiveShadow = true;
@@ -84,10 +121,12 @@ const builders = {
         if (opts.plates) {
           cyl(g, Math.min(cw, d / 2) * 0.33, 8, M.black, x, h, z, 32);
         } else {
-          cyl(g, 45, 18, M.black, x, h, z);
-          // pan support
-          box(g, cw * 0.82, 14, 14, M.dark, x, h + 18, z);
-          box(g, 14, 14, d * 0.38, M.dark, x, h + 18, z);
+          // cast-iron grate: photo on the top face (plain 0..1 UVs), dark sides
+          const gw = Math.min(cw, d / 2) * 0.94;
+          const grate = new THREE.Mesh(new THREE.BoxGeometry(gw, 24, gw), [M.dark, M.dark, M.grate, M.dark, M.dark, M.dark]);
+          grate.position.set(x, h + 12, z);
+          grate.castShadow = grate.receiveShadow = true;
+          g.add(grate);
         }
       }
     }
