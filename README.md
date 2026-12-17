@@ -89,3 +89,21 @@ One-time setup: **Settings → Pages → Build and deployment → Source: GitHub
 Note that **GitHub Pages sites are public** to anyone who has the link, even if the repository is private, unless you use GitHub Enterprise Cloud with private Pages. The page tells search engines not to index it, and client data stays in each user's browser. Still, if the URL must be truly private, put it behind an access gate: Cloudflare Pages + Cloudflare Access (free for small teams), or Netlify with password protection.
 
 To run it locally, serve the folder with any static server, for example `python3 -m http.server` in the repository folder, and open http://localhost:8000. ES modules don't load from `file://`.
+
+## Editing walls on the plan
+
+Click **🧱 Edit walls** above the 2D plan (or in the Room panel):
+
+- **Drag a wall's grip** to push it in or out. Neighbouring walls stretch to follow, and a wall that runs straight on gets a step.
+- **Drag a corner** to move it (it locks to right angles when it's close).
+- **Tap a wall** to type its exact length, move it by a set amount, split it in two, or mark it *Open* (no wall).
+- **Tap a corner** to type its position or remove it.
+- The Room panel has **Floor, all sides ±** (grows or shrinks the whole floor) and **Wall height ±**.
+
+Doors and windows move with their wall. Everything can be undone.
+
+## Publishing
+
+Every push to `main` redeploys the site. Pushes to any `claude/*` branch are merged into
+`main` and published automatically (`.github/workflows/auto-publish.yml`), so changes go
+live without merging a pull request.

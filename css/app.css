@@ -93,7 +93,7 @@ aside.right { grid-area: right; border-left: 1px solid var(--line); }
 .pane-tools label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .pane-tools .sep { width: 1px; height: 20px; background: var(--line); }
 .coords { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
-#plan { flex: 1; width: 100%; min-height: 0; touch-action: none; background: #fdfdfd; cursor: default; display: block; }
+#plan { user-select: none; -webkit-user-select: none; flex: 1; width: 100%; min-height: 0; touch-action: none; background: #fdfdfd; cursor: default; display: block; }
 #plan.panning { cursor: grabbing; }
 #view3d { flex: 1; min-height: 0; position: relative; }
 #view3d canvas { display: block; }
@@ -278,3 +278,17 @@ body.compact .modal-box table.grid { font-size: 13px; }
   body.compact .drawer { left: 54px; width: calc(100vw - 54px); }
   .rail .lb { font-size: 10px; }
 }
+
+/* wall editing on the plan */
+.wallmode-btn.on { background: var(--accent, #2f7cf6); color: #fff; border-color: transparent; }
+#plan.wallmode .item { pointer-events: none; opacity: .45; }
+#plan .w-hit { cursor: move; }
+#plan .w-vtx { cursor: grab; }
+#plan .w-grip { cursor: move; }
+.wall-hint { font-size: 12.5px; color: var(--muted); margin: 0 0 10px; line-height: 1.4; }
+.btn-row.tight button { padding: 6px 8px; min-width: 0; }
+.seg2 { display: flex; gap: 0; }
+.seg2 button { flex: 1; border-radius: 0; }
+.seg2 button:first-child { border-radius: 6px 0 0 6px; }
+.seg2 button:last-child { border-radius: 0 6px 6px 0; }
+.seg2 button.on { background: var(--accent, #2f7cf6); color: #fff; border-color: transparent; }

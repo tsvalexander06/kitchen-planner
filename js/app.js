@@ -1,7 +1,7 @@
 import { DEFAULT_CATALOG, CATEGORIES, TYPES, CAT_COLORS } from "./catalog.js";
 import { renderPlan, bbox, planExtents, positionNumbers, STRUCTURAL, isOverhead, fontSize } from "./plan2d.js";
 import { View3D } from "./view3d.js";
-import { roomPoly, roomEdges, polyBounds, pointInPoly, nearestWall, inwardRotation, segmentsToPoly, polyToSegments } from "./room.js";
+import { roomPoly, roomEdges, polyBounds, pointInPoly, nearestWall, inwardRotation, segmentsToPoly, polyToSegments, normalizePoly } from "./room.js";
 import { parseCSV, toCSV, guessType, parseOpts, optsToString } from "./csv.js";
 
 // ---------------------------------------------------------------- storage
@@ -99,6 +99,8 @@ function update3D() {
 const svg = $("#plan");
 let vb = null; // viewBox {x,y,w,h}
 let dragging = null;
+let wallMode = false; // "Edit walls": walls and corners can be dragged on the plan
+let wallSel = null; // {kind: "edge"|"vertex", i}
 
 function fitPlan() {
   const e = planExtents(project, ui.dims);
@@ -153,7 +155,179 @@ function insideRoom(b) {
 
 function render2D() {
   if (!vb) fitPlan();
-  svg.innerHTML = renderPlan(project, { selectedId, clashes: findClashes(), showDims: ui.dims, showNames: ui.names });
+  svg.innerHTML = renderPlan(project, { selectedId, clashes: findClashes(), showDims: ui.dims, showNames: ui.names }) + (wallMode ? wallOverlay() : "");
+  svg.classList.toggle("wallmode", wallMode);
+  $("#wallMode").classList.toggle("on", wallMode);
+}
+
+// ---------------------------------------------------------------- wall editing
+// Handles drawn over the plan in "Edit walls" mode: a grip on every wall (drag to push the
+// wall in or out), a dot on every corner (drag to move it), and each wall's length.
+function wallOverlay() {
+  const room = project.room, T = room.t;
+  const k = mmPerPx() * (document.body.classList.contains("compact") ? 1.4 : 1);
+  const f = (v) => Math.round(v);
+  let out = `<g class="walledit">`;
+  for (const e of roomEdges(room)) {
+    const sel = wallSel && wallSel.kind === "edge" && wallSel.i === e.i;
+    const mx = (e.a.x + e.b.x) / 2, my = (e.a.y + e.b.y) / 2;
+    const ox = mx + e.nOut.x * T / 2, oy = my + e.nOut.y * T / 2;
+    const ang = (e.angle * 180) / Math.PI;
+    out += `<line x1="${f(e.a.x)}" y1="${f(e.a.y)}" x2="${f(e.b.x)}" y2="${f(e.b.y)}" stroke="${sel ? "#2f7cf6" : e.kind === "open" ? "#e0a100" : "#2f7cf6"}" stroke-opacity="${sel ? 0.9 : 0.35}" stroke-width="${f((sel ? 7 : 4) * k)}" ${e.kind === "open" ? `stroke-dasharray="${f(14 * k)} ${f(8 * k)}"` : ""}/>`;
+    out += `<line class="w-hit" data-edge="${e.i}" x1="${f(e.a.x)}" y1="${f(e.a.y)}" x2="${f(e.b.x)}" y2="${f(e.b.y)}" stroke="transparent" stroke-width="${f(Math.max(T + 10 * k, 26 * k))}"/>`;
+    out += `<rect class="w-grip" data-edge="${e.i}" x="${f(-17 * k)}" y="${f(-7 * k)}" width="${f(34 * k)}" height="${f(14 * k)}" rx="${f(7 * k)}" fill="${sel ? "#2f7cf6" : "#fff"}" stroke="#2f7cf6" stroke-width="${f(2.5 * k)}" transform="translate(${f(ox)} ${f(oy)}) rotate(${ang.toFixed(2)})"/>`;
+    // length label just inside the wall
+    const lx = mx + e.nIn.x * 26 * k, ly = my + e.nIn.y * 26 * k;
+    const txt = `${Math.round(e.len)}${e.kind === "open" ? " open" : ""}`;
+    const tw = txt.length * 7.5 * k + 10 * k;
+    out += `<g pointer-events="none" transform="translate(${f(lx)} ${f(ly)})"><rect x="${f(-tw / 2)}" y="${f(-10 * k)}" width="${f(tw)}" height="${f(20 * k)}" rx="${f(4 * k)}" fill="${sel ? "#2f7cf6" : "#fff"}" stroke="#2f7cf6" stroke-width="${f(1 * k)}"/><text text-anchor="middle" dominant-baseline="central" font-size="${f(13 * k)}" font-family="system-ui,sans-serif" font-weight="600" fill="${sel ? "#fff" : "#1d3f73"}">${txt}</text></g>`;
+  }
+  roomPoly(room).forEach((q, i) => {
+    const sel = wallSel && wallSel.kind === "vertex" && wallSel.i === i;
+    out += `<circle class="w-vtx" data-vertex="${i}" cx="${f(q.x)}" cy="${f(q.y)}" r="${f(9 * k)}" fill="${sel ? "#2f7cf6" : "#fff"}" stroke="#2f7cf6" stroke-width="${f(3 * k)}"/>`;
+  });
+  return out + `</g>`;
+}
+
+function setWallMode(on) {
+  wallMode = on;
+  wallSel = null;
+  if (on) {
+    if (!project.room.poly) project.room.poly = roomPoly(project.room).map((q) => ({ ...q }));
+    selectedId = null;
+    v3.setSelected(null);
+    toast("Drag a wall or a corner. Tap a wall to type its length or mark it open.");
+  }
+  refresh({ no3d: true });
+}
+
+const gridStep = () => Math.max(10, settings.grid || 10);
+const snapG = (v) => Math.round(v / gridStep()) * gridStep();
+
+// Push edge i of poly out (delta > 0) or in along its outward normal. A neighbour that runs
+// straight on from this wall gets a new corner, so only this wall moves and a step appears.
+function moveEdge(poly, i, delta) {
+  const P = poly.map((q) => ({ ...q }));
+  const e = roomEdges({ poly: P })[i];
+  const n = P.length;
+  const par = (a, b, c) => Math.abs((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)) < 1e-6;
+  let ia = i, ib = (i + 1) % n;
+  const prev = P[(i - 1 + n) % n], next = P[(i + 2) % n];
+  if (par(prev, P[ia], P[ib])) {
+    P.splice(ia, 0, { x: P[ia].x, y: P[ia].y, kind: "wall" });
+    ia += 1; ib = (ia + 1) % P.length;
+  }
+  if (par(P[ia], P[ib], next)) {
+    P.splice(ib + 1, 0, { x: P[ib].x, y: P[ib].y, kind: P[ib].kind });
+    P[ib].kind = "wall";
+  }
+  for (const j of [ia, ib]) { P[j].x += e.nOut.x * delta; P[j].y += e.nOut.y * delta; }
+  return P;
+}
+
+// Tidy the outline after an edit: drop zero-length sides, shift it back to (0,0) and move
+// everything in the room by the same amount, so nothing jumps on screen.
+function finishRoomEdit(keepNear) {
+  const room = project.room;
+  const raw = room.poly;
+  if (Math.abs(polyAreaOf({ poly: raw })) < 250000) return false; // < 0.25 m² — refuse
+  const bd = polyBounds(raw);
+  const norm = normalizePoly(raw);
+  for (const it of project.items) { it.x -= bd.x0; it.y -= bd.y0; }
+  if (vb) { vb.x -= bd.x0; vb.y -= bd.y0; }
+  room.poly = norm;
+  const nb = polyBounds(norm);
+  room.w = nb.x1; room.d = nb.y1;
+  resnapOpenings();
+  wallSel = null;
+  if (keepNear) {
+    // re-select the wall closest to where the edited one ended up
+    const x = keepNear.x - bd.x0, y = keepNear.y - bd.y0;
+    let best = null, bdist = Infinity;
+    for (const e of roomEdges(room)) {
+      const d = Math.hypot((e.a.x + e.b.x) / 2 - x, (e.a.y + e.b.y) / 2 - y);
+      if (d < bdist) { bdist = d; best = e.i; }
+    }
+    if (best !== null) wallSel = { kind: "edge", i: best };
+  }
+  v3.firstFit = true;
+  return true;
+}
+
+// openings (doors/windows) standing in wall i, with their positions before an edit
+function openingsOnEdge(i) {
+  return project.items
+    .filter((o) => (o.type === "door" || o.type === "window"))
+    .filter((o) => { const nw = nearestWall(project.room, o.x, o.y); return nw && nw.e.i === i && nw.dist < project.room.t + 100; })
+    .map((o) => ({ o, x: o.x, y: o.y }));
+}
+
+function wallEdit(fn) {
+  const before = snapshot();
+  const ok = fn();
+  if (ok === false) { project = JSON.parse(before); projects[project.id] = project; toast("That would make the room too small."); refresh(); return; }
+  commit(before);
+}
+
+function pushWall(i, delta) {
+  wallEdit(() => {
+    const e = roomEdges(project.room)[i];
+    const ops = openingsOnEdge(i);
+    project.room.poly = moveEdge(roomPoly(project.room), i, delta);
+    for (const q of ops) { q.o.x = q.x + e.nOut.x * delta; q.o.y = q.y + e.nOut.y * delta; }
+    return finishRoomEdit({ x: (e.a.x + e.b.x) / 2 + e.nOut.x * delta, y: (e.a.y + e.b.y) / 2 + e.nOut.y * delta });
+  });
+}
+function setWallLength(i, len) {
+  wallEdit(() => {
+    const P = roomPoly(project.room).map((q) => ({ ...q }));
+    const n = P.length, e = roomEdges(project.room)[i];
+    const d = len - e.len;
+    const ib = (i + 1) % n, ic = (i + 2) % n;
+    // move the following wall along with the end of this one, so it keeps its own length
+    const c = P[ic], b = P[ib];
+    const nextPar = Math.abs(e.u.x * (c.y - b.y) - e.u.y * (c.x - b.x)) < 1e-6;
+    for (const j of nextPar ? [ib] : [ib, ic]) { P[j].x += e.u.x * d; P[j].y += e.u.y * d; }
+    project.room.poly = P;
+    const mid = { x: e.a.x + e.u.x * len / 2, y: e.a.y + e.u.y * len / 2 };
+    return finishRoomEdit(mid);
+  });
+}
+function setWallKind(i, kind) {
+  change(() => { project.room.poly = roomPoly(project.room).map((q) => ({ ...q })); project.room.poly[i].kind = kind; });
+}
+function splitWall(i) {
+  change(() => {
+    const P = roomPoly(project.room).map((q) => ({ ...q }));
+    const a = P[i], b = P[(i + 1) % P.length];
+    P.splice(i + 1, 0, { x: snapG((a.x + b.x) / 2), y: snapG((a.y + b.y) / 2), kind: a.kind });
+    project.room.poly = P;
+    wallSel = { kind: "edge", i };
+  });
+  toast("Wall split in two. Drag either half, or mark one half open.");
+}
+function deleteCorner(i) {
+  const P = roomPoly(project.room);
+  if (P.length <= 3) return toast("A room needs at least 3 corners.");
+  wallEdit(() => { project.room.poly = P.filter((_, j) => j !== i).map((q) => ({ ...q })); return finishRoomEdit(); });
+}
+function moveCorner(i, x, y) {
+  wallEdit(() => { const P = roomPoly(project.room).map((q) => ({ ...q })); P[i].x = x; P[i].y = y; project.room.poly = P; return finishRoomEdit(); });
+  wallSel = null;
+}
+// Grow (d > 0) or shrink the whole floor by d on every side.
+function growRoom(d) {
+  wallEdit(() => {
+    const P = roomPoly(project.room);
+    const E = roomEdges(project.room);
+    const n = P.length;
+    project.room.poly = P.map((q, i) => {
+      const A = E[(i - 1 + n) % n].nOut, B = E[i].nOut;
+      const k = d / (1 + A.x * B.x + A.y * B.y || 1);
+      return { x: q.x + (A.x + B.x) * k, y: q.y + (A.y + B.y) * k, kind: q.kind };
+    });
+    return finishRoomEdit();
+  });
 }
 
 function snapMove(it, nx, ny) {
@@ -231,6 +405,20 @@ svg.addEventListener("pointerdown", (e) => {
   if (pointers.size > 2) return;
   const g = e.target.closest(".item");
   const p = svgPoint(e);
+  if (wallMode && e.button === 0) {
+    const he = e.target.closest("[data-edge]"), hv = e.target.closest("[data-vertex]");
+    if (he || hv) {
+      const base = roomPoly(project.room).map((q) => ({ ...q }));
+      if (he) {
+        const i = +he.dataset.edge;
+        const ed = roomEdges(project.room)[i];
+        dragging = { kind: "edge", i, e: ed, ops: openingsOnEdge(i), p0: p, base, before: snapshot(), moved: false, sx: e.clientX, sy: e.clientY, delta: 0 };
+      } else {
+        dragging = { kind: "vertex", i: +hv.dataset.vertex, p0: p, base, before: snapshot(), moved: false, sx: e.clientX, sy: e.clientY };
+      }
+      return;
+    }
+  }
   if (g && e.button === 0) {
     const it = project.items.find((i) => i.id === g.dataset.id);
     if (!it) return;
@@ -257,6 +445,32 @@ svg.addEventListener("pointermove", (e) => {
   const p = svgPoint(e);
   $("#coords").textContent = `x ${Math.round(p.x)}  y ${Math.round(p.y)} mm`;
   if (!dragging) return;
+  if (dragging.kind === "edge" || dragging.kind === "vertex") {
+    const d = dragging;
+    if (!d.moved && Math.abs(e.clientX - d.sx) + Math.abs(e.clientY - d.sy) < (e.pointerType === "touch" ? 8 : 3)) return;
+    d.moved = true;
+    if (d.kind === "edge") {
+      const n = d.e.nOut;
+      d.delta = snapG((p.x - d.p0.x) * n.x + (p.y - d.p0.y) * n.y);
+      project.room.poly = moveEdge(d.base, d.i, d.delta);
+      for (const q of d.ops) { q.o.x = q.x + n.x * d.delta; q.o.y = q.y + n.y * d.delta; }
+      $("#coords").textContent = `wall ${d.delta >= 0 ? "out" : "in"} ${Math.abs(d.delta)} mm`;
+    } else {
+      const P = d.base.map((q) => ({ ...q }));
+      const n = P.length;
+      let x = snapG(p.x), y = snapG(p.y);
+      // keep right angles: lock to a neighbour's x or y when close
+      const thr = 14 * mmPerPx();
+      for (const nb of [P[(d.i - 1 + n) % n], P[(d.i + 1) % n]]) {
+        if (Math.abs(p.x - nb.x) < thr) x = nb.x;
+        if (Math.abs(p.y - nb.y) < thr) y = nb.y;
+      }
+      P[d.i].x = x; P[d.i].y = y;
+      project.room.poly = P;
+    }
+    render2D();
+    return;
+  }
   if (dragging.kind === "item") {
     // ignore finger jitter so a tap selects without nudging the unit
     if (!dragging.moved && Math.abs(e.clientX - dragging.sx) + Math.abs(e.clientY - dragging.sy) < (e.pointerType === "touch" ? 8 : 2)) return;
@@ -282,8 +496,28 @@ function pointerEnd(e) {
   const d = dragging;
   dragging = null;
   svg.classList.remove("panning");
+  if (d.kind === "edge" || d.kind === "vertex") {
+    if (!d.moved) {
+      wallSel = { kind: d.kind, i: d.i };
+      render2D();
+      renderProps();
+      if (document.body.classList.contains("compact") && openPanelName !== "props") openDrawer("props");
+      else updateSelBar();
+      return;
+    }
+    const near = d.kind === "edge" ? { x: (d.e.a.x + d.e.b.x) / 2 + d.e.nOut.x * d.delta, y: (d.e.a.y + d.e.b.y) / 2 + d.e.nOut.y * d.delta } : null;
+    if (!finishRoomEdit(near)) {
+      project = JSON.parse(d.before); projects[project.id] = project;
+      toast("That would make the room too small.");
+      refresh();
+      return;
+    }
+    commit(d.before);
+    return;
+  }
   if (d.kind === "item" && d.moved) commit(d.before);
   if (d.kind === "pan" && !d.moved) {
+    if (wallMode && wallSel) { wallSel = null; render2D(); renderProps(); return; }
     if (selectedId) select(null);
     closeDrawer();
   }
@@ -463,6 +697,7 @@ function renderProps(liveOnly = false) {
     if (it) { const b = bbox(it); const fx = $("#pX"), fy = $("#pY"); if (fx && document.activeElement !== fx) fx.value = Math.round(b.x0); if (fy && document.activeElement !== fy) fy.value = Math.round(b.y0); }
     return;
   }
+  if (wallMode && wallSel) return renderWallProps(el);
   if (!it) return renderRoomProps(el);
   const b = bbox(it);
   const nums = positionNumbers(project.items);
@@ -529,6 +764,54 @@ function renderProps(liveOnly = false) {
   setField("pNote", (v) => (it.note = v));
 }
 
+function renderWallProps(el) {
+  const room = project.room;
+  const P = roomPoly(room), E = roomEdges(room);
+  if (wallSel.i >= P.length) { wallSel = null; return renderRoomProps(el); }
+  if (wallSel.kind === "edge") {
+    const e = E[wallSel.i];
+    el.innerHTML = `<div class="props">
+      <h3>Wall ${wallSel.i + 1} of ${E.length}</h3>
+      <p class="wall-hint">Drag the wall's grip on the plan to push it in or out, or type exact values here.</p>
+      <div class="section"><div class="t">Type</div>
+        <div class="seg2"><button data-k="wall" class="${e.kind === "wall" ? "on" : ""}">▮ Wall</button><button data-k="open" class="${e.kind === "open" ? "on" : ""}">┆ Open (no wall)</button></div>
+      </div>
+      <div class="section"><div class="t">Length (inside, mm)</div>
+        <div class="field"><label>Length</label><input id="wLen" type="number" step="10" value="${Math.round(e.len)}"></div>
+      </div>
+      <div class="section"><div class="t">Move this wall</div>
+        <div class="btn-row tight"><button data-push="-500">⟵ in 500</button><button data-push="-100">in 100</button><button data-push="100">out 100</button><button data-push="500">out 500 ⟶</button></div>
+        <div class="field" style="margin-top:6px"><label>Move by (mm, + = out)</label><input id="wPush" type="number" step="10" placeholder="e.g. 250"></div>
+      </div>
+      <div class="section"><div class="t">More</div>
+        <div class="btn-row"><button id="wSplit">✂ Split into two walls</button></div>
+        <div class="btn-row"><button id="wDone">✓ Done</button></div>
+      </div>
+    </div>`;
+    el.querySelectorAll("[data-k]").forEach((b) => (b.onclick = () => setWallKind(wallSel.i, b.dataset.k)));
+    el.querySelectorAll("[data-push]").forEach((b) => (b.onclick = () => pushWall(wallSel.i, +b.dataset.push)));
+    $("#wLen").onchange = (ev) => { const v = num(ev.target.value, e.len); if (v >= 50) setWallLength(wallSel.i, v); };
+    $("#wPush").onchange = (ev) => { const v = num(ev.target.value, 0); if (v) pushWall(wallSel.i, v); };
+    $("#wSplit").onclick = () => splitWall(wallSel.i);
+    $("#wDone").onclick = () => { wallSel = null; refresh({ no3d: true }); };
+  } else {
+    const q = P[wallSel.i];
+    el.innerHTML = `<div class="props">
+      <h3>Corner ${wallSel.i + 1}</h3>
+      <p class="wall-hint">Drag the corner on the plan (it locks to right angles), or type its position.</p>
+      <div class="section"><div class="t">Position (mm)</div>
+        <div class="field"><label>X</label><input id="cX" type="number" step="10" value="${Math.round(q.x)}"></div>
+        <div class="field"><label>Y</label><input id="cY" type="number" step="10" value="${Math.round(q.y)}"></div>
+      </div>
+      <div class="btn-row"><button id="cDel" class="danger">🗑 Remove corner</button><button id="wDone">✓ Done</button></div>
+    </div>`;
+    const upd = () => moveCorner(wallSel.i, num($("#cX").value, q.x), num($("#cY").value, q.y));
+    $("#cX").onchange = upd; $("#cY").onchange = upd;
+    $("#cDel").onclick = () => { const i = wallSel.i; wallSel = null; deleteCorner(i); };
+    $("#wDone").onclick = () => { wallSel = null; refresh({ no3d: true }); };
+  }
+}
+
 function renderRoomProps(el) {
   const r = project.room;
   el.innerHTML = `<div class="props">
@@ -542,7 +825,10 @@ function renderRoomProps(el) {
         <div><label>Depth</label><input id="rD" type="number" step="10" value="${r.d}"></div>
         <div><label>Height</label><input id="rH" type="number" step="10" value="${r.h}"></div>
       </div>`}
-      <div class="btn-row"><button id="rShape">📐 ${r.poly ? "Edit room shape" : "Custom room shape…"}</button></div>
+      <div class="btn-row"><button id="rWalls" class="${wallMode ? "primary" : ""}">🧱 ${wallMode ? "Stop editing walls" : "Edit walls on the plan"}</button></div>
+      <div class="btn-row"><button id="rShape">📐 ${r.poly ? "Type the room shape…" : "Custom room shape…"}</button></div>
+      <div class="field"><label>Floor, all sides</label><div class="btn-row tight" style="margin:0"><button data-grow="-100">− 100</button><button data-grow="100">+ 100</button><button data-grow="500">+ 500</button></div></div>
+      <div class="field"><label>Wall height</label><div class="btn-row tight" style="margin:0"><button data-hgt="-100">− 100</button><button data-hgt="100">+ 100</button></div></div>
       <div class="field"><label>Wall thickness</label><input id="rT" type="number" step="10" value="${r.t}"></div>
       <div class="field"><label>Snap grid</label><select id="rGrid">${[1, 10, 25, 50, 100].map((g) => `<option value="${g}" ${settings.grid == g ? "selected" : ""}>${g === 1 ? "off" : g + " mm"}</option>`).join("")}</select></div>
     </div>
@@ -569,6 +855,12 @@ function renderRoomProps(el) {
     bind("rD", (v) => roomChange("d", v));
   }
   $("#rShape").onclick = showShapeEditor;
+  $("#rWalls").onclick = () => setWallMode(!wallMode);
+  el.querySelectorAll("[data-grow]").forEach((b) => (b.onclick = () => growRoom(+b.dataset.grow)));
+  el.querySelectorAll("[data-hgt]").forEach((b) => (b.onclick = () => change(() => {
+    r.h = Math.max(1500, r.h + +b.dataset.hgt);
+    for (const it of project.items) if (it.type === "column" || it.type === "wall") it.h = r.h;
+  })));
   bind("rH", (v) => roomChange("h", v));
   bind("rT", (v) => roomChange("t", v));
   $("#rGrid").addEventListener("change", (e) => { settings.grid = +e.target.value; LS.set("settings", settings); });
@@ -718,6 +1010,7 @@ $("#zoomFit").onclick = fitPlan;
 $("#zoomIn").onclick = () => zoomAt(1 / 1.25);
 $("#zoomOut").onclick = () => zoomAt(1.25);
 $("#optSnap").onchange = (e) => (ui.snap = e.target.checked);
+$("#wallMode").onclick = () => setWallMode(!wallMode);
 $("#optDims").onchange = (e) => { ui.dims = e.target.checked; render2D(); };
 $("#optNames").onchange = (e) => { ui.names = e.target.checked; render2D(); };
 $$("[data-cam]").forEach((b) => (b.onclick = () => v3.fit(b.dataset.cam)));
@@ -731,7 +1024,12 @@ document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === "z" && !typing) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === "y" && !typing) { e.preventDefault(); redo(); return; }
-  if (e.key === "Escape") { closeModal(); $("#exportMenu").classList.remove("open"); if (!typing) select(null); return; }
+  if (e.key === "Escape") {
+    closeModal(); $("#exportMenu").classList.remove("open");
+    if (!typing && wallMode) { wallSel ? (wallSel = null, refresh({ no3d: true })) : setWallMode(false); return; }
+    if (!typing) select(null);
+    return;
+  }
   if (typing || !$("#modal").classList.contains("hidden")) return;
   if (mod && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSel(); return; }
   if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSel(); }
@@ -831,7 +1129,7 @@ function updateSelBar() {
   rot.style.display = it && (it.type === "door" || it.type === "window") ? "none" : "";
   $("#rail [data-rail=undo]").disabled = !undoStack.length;
   $("#rail [data-rail=redo]").disabled = !redoStack.length;
-  if (openPanelName === "props") $("#drawerTitle").textContent = it ? "Edit unit" : "Room & project";
+  if (openPanelName === "props") $("#drawerTitle").textContent = wallMode && wallSel ? (wallSel.kind === "edge" ? "Edit wall" : "Edit corner") : it ? "Edit unit" : "Room & project";
 }
 $("#selBar").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-sel]");

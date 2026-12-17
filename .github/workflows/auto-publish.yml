@@ -1,0 +1,36 @@
+# Publishes work pushed to a claude/* branch straight away: the branch is merged
+# into main and the site is redeployed, so nothing has to be merged by hand.
+name: Auto-publish claude branches
+
+on:
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge the branch into main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$GITHUB_REF_NAME"
+          git merge --no-edit "origin/$GITHUB_REF_NAME"
+          git push origin main
+      - name: Redeploy the site
+        # pushes made with GITHUB_TOKEN don't start other workflows, so start the deploy here
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-pages.yml --ref main
